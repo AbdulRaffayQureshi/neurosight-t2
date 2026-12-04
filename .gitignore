@@ -1,0 +1,35 @@
+# --- ADNI data governance: NEVER commit imaging or patient data ---
+*.nii
+*.nii.gz
+*.dcm
+data/
+*.csv
+
+# --- Secrets / environment ---
+.env
+.env.*
+!.env.example
+!frontend/.env.local.example
+.venv/
+
+# --- Model binaries (keep preprocessing_config.json / test_metrics.json tracked) ---
+backend/artifacts/*.pt
+*.pt
+*.pth
+
+# --- Frontend ---
+node_modules/
+.next/
+frontend/out/
+
+# --- Python / tooling ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.ruff_cache/
+.mypy_cache/
+
+# --- OS / IDE ---
+.DS_Store
+.vscode/
