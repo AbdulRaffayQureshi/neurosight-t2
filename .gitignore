@@ -33,3 +33,4 @@ __pycache__/
 # --- OS / IDE ---
 .DS_Store
 .vscode/
+frontend/tsconfig.tsbuildinfo

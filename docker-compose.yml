@@ -1,0 +1,44 @@
+name: neurosight-t2
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: neurosight-t2-backend:latest
+    container_name: neurosight-backend
+    ports:
+      - "8000:8000"
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: "8000"
+      CORS_ORIGINS: http://localhost:3000
+      DATA_DIR: /app/data
+      MODEL_WEIGHTS_PATH: /app/backend/artifacts/resnet_t2_best.pt
+      PREPROCESS_CONFIG_PATH: /app/backend/artifacts/preprocessing_config.json
+      METRICS_JSON_PATH: /app/backend/artifacts/test_metrics.json
+    volumes:
+      # Drop Kaggle-trained resnet_t2_best.pt / test_metrics.json here; no rebuild needed.
+      - ./backend/artifacts:/app/backend/artifacts:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    image: neurosight-t2-frontend:latest
+    container_name: neurosight-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

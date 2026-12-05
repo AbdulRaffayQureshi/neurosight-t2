@@ -1,0 +1,32 @@
+# VCS / env
+.git
+.gitignore
+.venv
+.env
+.env.*
+!.env.example
+
+# Data governance (ADNI) — never enter any image layer
+data/
+**/*.nii
+**/*.nii.gz
+**/*.dcm
+**/*.csv
+**/*.pt
+
+# Not needed at runtime
+notebooks/
+tests/
+
+# Frontend build artifacts
+frontend/node_modules
+frontend/.next
+frontend/.env.local
+frontend/tsconfig.tsbuildinfo
+
+# Python caches
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
