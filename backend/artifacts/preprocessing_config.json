@@ -1,0 +1,28 @@
+{
+  "model_backbone": "resnet50",
+  "input_size": [
+    224,
+    224
+  ],
+  "num_slices": 3,
+  "slice_axis": "axial",
+  "intensity_clip_percentiles": [
+    1.0,
+    99.0
+  ],
+  "normalize_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "normalize_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "class_labels": [
+    "CN",
+    "MCI",
+    "AD"
+  ]
+}
