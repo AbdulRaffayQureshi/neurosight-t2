@@ -1,10 +1,17 @@
-"""ResNet-18/50 trainer: warmup (head only) -> full fine-tune; best-by-val-Macro-F1; scan + patient-level test eval."""
+"""ResNet-18/50 + DenseNet-121 trainer: warmup (head only) -> full fine-tune; best-by-val-Macro-F1; scan + patient-level test eval.
+
+Outputs in --output_dir: `<backbone>_t2_best.pt`, `preprocessing_config.<backbone>.json`, `test_metrics.json` (per-model
+entries merged under `models`), plus the legacy alias `resnet_t2_best.pt` + `preprocessing_config.json` (disable with
+--no_legacy_alias for non-primary runs).
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 import random
+import shutil
 import sys
 import time
 import warnings
@@ -28,17 +35,38 @@ from backend.config import get_settings
 from ml.dataset import T2SliceDataset, class_weights_from_summary
 from ml.dataset_split import subject_strat_labels
 from ml.metadata_filter import LABEL_TO_ID
-from shared.gradcam_utils import BACKBONES, build_resnet_model, load_checkpoint, save_checkpoint
+from shared.gradcam_utils import (
+    BACKBONES,
+    build_resnet_model,
+    checkpoint_filename,
+    head_attr_name,
+    head_param_prefix,
+    load_checkpoint,
+    save_checkpoint,
+)
 from shared.preprocessing import PreprocessConfig
 
 logger = logging.getLogger("ml.train_resnet")
 
-WEIGHTS_NAME: Final[str] = "resnet_t2_best.pt"
+WEIGHTS_NAME: Final[str] = "resnet_t2_best.pt"  # legacy alias = primary (resnet50) checkpoint served by default
 CONFIG_NAME: Final[str] = "preprocessing_config.json"
 METRICS_NAME: Final[str] = "test_metrics.json"
+PRIMARY_BACKBONE: Final[str] = "resnet50"
 LABEL_NAMES: Final[List[str]] = sorted(LABEL_TO_ID, key=LABEL_TO_ID.__getitem__)
 LABEL_IDS: Final[List[int]] = [LABEL_TO_ID[n] for n in LABEL_NAMES]
 LABEL_SMOOTHING: Final[float] = 0.05
+
+
+def weights_name(backbone: str) -> str:
+    """Backbone-specific checkpoint filename (`resnet18_t2_best.pt`, `resnet50_t2_best.pt`, `densenet121_t2_best.pt`)."""
+    return checkpoint_filename(backbone)
+
+
+def preprocess_config_name(backbone: str) -> str:
+    """Per-backbone preprocessing config, used for single-model hot-swap (PREPROCESS_CONFIG_PATH)."""
+    if backbone not in BACKBONES:
+        raise ValueError(f"backbone must be one of {list(BACKBONES)}; got {backbone!r}")
+    return f"preprocessing_config.{backbone}.json"
 
 
 # --------------------------------------------------------------------------- utilities
@@ -51,9 +79,10 @@ def set_seed(seed: int) -> None:
 
 
 def set_backbone_trainable(model: nn.Module, trainable: bool) -> None:
-    """trainable=False -> only the `fc` head receives gradients."""
+    """trainable=False -> only the classification head (`fc.` / `classifier.`) receives gradients."""
+    prefix = head_param_prefix(model)
     for name, param in model.named_parameters():
-        param.requires_grad = trainable or name.startswith("fc.")
+        param.requires_grad = trainable or name.startswith(prefix)
 
 
 def _json_safe(value: Any) -> Any:
@@ -68,6 +97,23 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     return value
+
+
+json_safe = _json_safe
+
+
+def write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(_json_safe(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
 
 
 def make_loader(
@@ -149,6 +195,47 @@ def aggregate_by_subject(
     )
 
 
+def evaluate_probabilities(
+    subject_ids: Sequence[str], labels: np.ndarray, probs: np.ndarray
+) -> Tuple[Dict[str, Any], Dict[str, Any], int]:
+    """Scan probs -> (scan_level metrics, patient_level metrics, n_test_subjects). Shared by trainer and ensemble eval."""
+    scan_level = compute_metrics(labels, probs)
+    subjects, subject_labels, subject_probs = aggregate_by_subject(subject_ids, labels, probs)
+    return scan_level, compute_metrics(subject_labels, subject_probs), len(subjects)
+
+
+def build_model_entry(
+    *,
+    name: str,
+    kind: str,
+    members: Sequence[str],
+    model_version: str,
+    patient_level: Dict[str, Any],
+    scan_level: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """One `models[name]` entry of test_metrics.json (patient-level headline metrics + full scan/patient detail)."""
+    entry: Dict[str, Any] = {
+        "name": name,
+        "kind": kind,  # "single" | "ensemble"
+        "members": list(members),
+        "model_version": model_version,
+        "evaluation_level": "patient",
+        "macro_f1": patient_level["macro_f1"],
+        "balanced_accuracy": patient_level["balanced_accuracy"],
+        "macro_roc_auc": patient_level["macro_roc_auc"],
+        "per_class_f1": {n: patient_level["per_class_metrics"][n]["f1"] for n in LABEL_NAMES},
+        "per_class_metrics": patient_level["per_class_metrics"],
+        "confusion_matrix": patient_level["confusion_matrix"],
+        "class_labels": list(LABEL_NAMES),
+        "scan_level": scan_level,
+        "patient_level": patient_level,
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
 # --------------------------------------------------------------------------- train / predict loops
 def train_one_epoch(
     model: nn.Module,
@@ -164,8 +251,9 @@ def train_one_epoch(
 ) -> float:
     model.train()
     if backbone_frozen:  # keep BatchNorm running stats of the pretrained backbone fixed
+        head_name = head_attr_name(model)
         for name, child in model.named_children():
-            if name != "fc":
+            if name != head_name:
                 child.eval()
     params = [p for p in model.parameters() if p.requires_grad]
     loss_sum, seen = 0.0, 0
@@ -234,6 +322,24 @@ def _merge_ablation(metrics_path: Path, row: Dict[str, Any]) -> List[Dict[str, A
     return sorted(rows, key=lambda r: str(r["backbone"]))
 
 
+def merge_models(metrics_path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Upsert `models[name]`, keep other models, drop ensemble entries made stale by retraining a member."""
+    models: Dict[str, Dict[str, Any]] = {}
+    if metrics_path.is_file():
+        try:
+            previous = json.loads(metrics_path.read_text(encoding="utf-8")).get("models", {})
+            if isinstance(previous, dict):
+                models = {str(k): v for k, v in previous.items() if isinstance(v, dict)}
+        except (json.JSONDecodeError, AttributeError, OSError):
+            models = {}
+    if entry.get("kind") != "ensemble":
+        models = {
+            k: v for k, v in models.items() if not (v.get("kind") == "ensemble" and name in (v.get("members") or []))
+        }
+    models[name] = entry
+    return models
+
+
 # --------------------------------------------------------------------------- orchestration
 def _validate_args(args: argparse.Namespace) -> None:
     if args.epochs < 1:
@@ -284,7 +390,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     if not frozen:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs - args.warmup_epochs))
 
-    best_path = output_dir / WEIGHTS_NAME
+    best_path = output_dir / weights_name(args.backbone)
     best_f1, best_epoch, stale = -1.0, 0, 0
     history: List[Dict[str, Any]] = []
 
@@ -338,12 +444,18 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     if meta["model_backbone"] != args.backbone:
         raise RuntimeError("Reloaded checkpoint backbone mismatch.")
     probs, labels, _, _ = predict_loader(best_model, loaders["test"], device, use_amp=use_amp)
-    scan_level = compute_metrics(labels, probs)
-    subjects, subject_labels, subject_probs = aggregate_by_subject(datasets["test"].subject_ids, labels, probs)
-    patient_level = compute_metrics(subject_labels, subject_probs)
+    scan_level, patient_level, n_subjects = evaluate_probabilities(datasets["test"].subject_ids, labels, probs)
 
-    cfg.to_json(output_dir / CONFIG_NAME)
+    # Artifacts: per-backbone config always; legacy alias (+ canonical config) only for the primary run.
+    cfg.to_json(output_dir / preprocess_config_name(args.backbone))
+    if not args.no_legacy_alias:
+        _copy_atomic(best_path, output_dir / WEIGHTS_NAME)
+        cfg.to_json(output_dir / CONFIG_NAME)
+    elif not (output_dir / CONFIG_NAME).is_file():
+        cfg.to_json(output_dir / CONFIG_NAME)  # keep ml.eval_ensemble / backend bootstrappable on a fresh dir
+
     metrics_path = output_dir / METRICS_NAME
+    model_version = f"{args.backbone}-t2-v1"
     ablation_row = {
         "backbone": args.backbone,
         "macro_f1": patient_level["macro_f1"],
@@ -352,11 +464,34 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "best_val_macro_f1": best_f1,
         "epochs": len(history),
     }
+    entry = build_model_entry(
+        name=args.backbone,
+        kind="single",
+        members=[args.backbone],
+        model_version=model_version,
+        patient_level=patient_level,
+        scan_level=scan_level,
+        extra={
+            "checkpoint": weights_name(args.backbone),
+            "pretrained": not args.no_pretrained,
+            "best_epoch": best_epoch,
+            "best_val_macro_f1": best_f1,
+            "epochs": int(args.epochs),
+            "epochs_completed": len(history),
+            "warmup_epochs": int(args.warmup_epochs),
+            "seed": int(args.seed),
+        },
+    )
+    merged_models = merge_models(metrics_path, args.backbone, entry)
+    ablation = [
+        r for r in _merge_ablation(metrics_path, ablation_row)
+        if not (str(r["backbone"]).startswith("ensemble_") and str(r["backbone"]) not in merged_models)
+    ]
     payload: Dict[str, Any] = {
         "primary_model": args.backbone,
-        "model_version": f"{args.backbone}-t2-v1",
+        "model_version": model_version,
         "evaluation_level": "patient",
-        "test_subjects": len(subjects),
+        "test_subjects": n_subjects,
         "test_scans": int(scan_level["n"]),
         "macro_f1": patient_level["macro_f1"],
         "balanced_accuracy": patient_level["balanced_accuracy"],
@@ -364,7 +499,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "class_labels": list(LABEL_NAMES),
         "confusion_matrix": patient_level["confusion_matrix"],
         "per_class_metrics": patient_level["per_class_metrics"],
-        "ablation_table": _merge_ablation(metrics_path, ablation_row),
+        "ablation_table": ablation,
+        "models": merged_models,
         "scan_level": scan_level,
         "patient_level": patient_level,
         "model_backbone": args.backbone,
@@ -377,7 +513,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "seed": int(args.seed),
         "history": history,
     }
-    metrics_path.write_text(json.dumps(_json_safe(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    write_json_atomic(metrics_path, payload)
     logger.info("Test (patient-level): macro_f1=%.4f balanced_acc=%.4f roc_auc=%s | wrote %s",
                 patient_level["macro_f1"], patient_level["balanced_accuracy"],
                 patient_level["macro_roc_auc"], output_dir)
@@ -386,10 +522,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
 def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     settings = get_settings()
-    p = argparse.ArgumentParser(description="Fine-tune ResNet-18/50 on ADNI T2 2.5D slices.")
+    p = argparse.ArgumentParser(description="Fine-tune ResNet-18/50 or DenseNet-121 on ADNI T2 2.5D slices.")
     p.add_argument("--backbone", choices=list(BACKBONES), default="resnet50")
     p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--warmup_epochs", type=int, default=2, help="Epochs with frozen backbone (fc head only).")
+    p.add_argument("--warmup_epochs", type=int, default=2, help="Epochs with frozen backbone (head only).")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight_decay", type=float, default=1e-2)
@@ -399,6 +535,11 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num_workers", type=int, default=2)
     p.add_argument("--no_pretrained", action="store_true", help="Random init (offline tests).")
+    p.add_argument(
+        "--no_legacy_alias",
+        action="store_true",
+        help="Do not (over)write resnet_t2_best.pt / preprocessing_config.json. Use for non-primary runs.",
+    )
     p.add_argument("--data_dir", type=Path, default=settings.data_dir)
     p.add_argument("--output_dir", type=Path, default=settings.model_weights_path.parent)
     return p.parse_args(argv)
