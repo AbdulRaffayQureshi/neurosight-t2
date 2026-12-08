@@ -34,3 +34,4 @@ __pycache__/
 .DS_Store
 .vscode/
 frontend/tsconfig.tsbuildinfo
+backend/artifacts/*.json
