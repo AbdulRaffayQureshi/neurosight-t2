@@ -1,543 +1,413 @@
 "use client";
 
+import { Loader2 } from "lucide-react";
+import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, BarChart3, Loader2, Inbox } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { ApiRequestError, getMetrics, isAbortError } from "@/lib/api";
-import { CLASS_LABELS } from "@/types/api";
-import type { MetricsResponse, PerClassMetric } from "@/types/api";
+import { cx } from "../lib/cx";
+import { ApiRequestError, getMetrics } from "../lib/api";
+import type { LevelMetrics, MetricsResponse, ModelMetrics } from "../types/api";
 
-type LoadState =
-  | { kind: "loading" }
-  | { kind: "empty" }
-  | { kind: "error"; message: string }
-  | { kind: "ready"; data: MetricsResponse };
+type LoadState = "loading" | "ready" | "empty" | "error";
+type Level = "patient" | "scan";
 
-const ENSEMBLE_KEY = "ensemble_resnet50_densenet121";
-const MODEL_ORDER: readonly string[] = ["resnet18", "resnet50", "densenet121", ENSEMBLE_KEY];
-const MODEL_LABELS: Record<string, string> = {
-  resnet18: "ResNet-18",
-  resnet50: "ResNet-50",
-  densenet121: "DenseNet-121",
-  [ENSEMBLE_KEY]: "Ensemble (R50 + D121)",
-};
-
-function modelLabel(key: string): string {
-  return MODEL_LABELS[key] ?? key;
+interface ModelLabel {
+  full: string;
+  chart: string;
+  short: string;
 }
 
-function fmt(v: unknown, digits = 3): string {
-  return typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "—";
-}
-
-function num(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
-
-function pick(row: Record<string, unknown>, keys: readonly string[]): number | null {
-  for (const k of keys) {
-    const v = num(row[k]);
-    if (v !== null) return v;
-  }
-  return null;
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-function strOrNull(v: unknown): string | null {
-  return typeof v === "string" && v.length > 0 ? v : null;
-}
-
-function strList(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-}
-
-function parseMatrix(v: unknown): number[][] | null {
-  if (!Array.isArray(v) || v.length === 0) return null;
-  const rows: number[][] = [];
-  for (const r of v) {
-    if (!Array.isArray(r)) return null;
-    rows.push(r.map((x) => (typeof x === "number" && Number.isFinite(x) ? x : 0)));
-  }
-  return rows;
-}
-
-interface PerClassRow {
-  label: string;
-  precision: number | null;
-  recall: number | null;
-  f1: number | null;
-  support: number | null;
-}
-
-function normalizePerClass(src: unknown, labels: readonly string[]): PerClassRow[] {
-  const byLabel = new Map<string, PerClassMetric>();
-  if (Array.isArray(src)) {
-    (src as PerClassMetric[]).forEach((row, i) => byLabel.set(String(row.label ?? row.class ?? labels[i] ?? i), row));
-  } else if (src && typeof src === "object") {
-    Object.entries(src as Record<string, PerClassMetric>).forEach(([k, v]) => byLabel.set(k, v));
-  }
-  return labels.map((label) => {
-    const m = byLabel.get(label) ?? {};
-    return {
-      label,
-      precision: pick(m, ["precision"]),
-      recall: pick(m, ["recall", "sensitivity"]),
-      f1: pick(m, ["f1", "f1_score", "f1-score"]),
-      support: pick(m, ["support", "n"]),
-    };
-  });
-}
-
-interface AblationRow {
-  model: string;
-  macro_f1: number | null;
-  balanced_accuracy: number | null;
-  macro_roc_auc: number | null;
-}
-
-/** Legacy fallback: `ablation_table` rows (list or dict) from test_metrics.json files without a `models` map. */
-function normalizeAblation(data: MetricsResponse): AblationRow[] {
-  const src = data.ablation_table;
-  const entries: Array<[string | null, Record<string, unknown>]> = Array.isArray(src)
-    ? src.map((r) => [null, r])
-    : src && typeof src === "object"
-      ? Object.entries(src).map(([k, v]) => [k, v])
-      : [];
-  return entries.map(([key, row], i) => ({
-    model: String(row.model ?? row.model_backbone ?? row.backbone ?? row.name ?? key ?? `row ${i + 1}`),
-    macro_f1: pick(row, ["macro_f1", "patient_macro_f1", "f1_macro", "test_macro_f1"]),
-    balanced_accuracy: pick(row, ["balanced_accuracy", "patient_balanced_accuracy", "bal_acc"]),
-    macro_roc_auc: pick(row, ["macro_roc_auc", "roc_auc_macro", "roc_auc", "auc"]),
-  }));
-}
-
-interface ModelView {
+interface Column {
   key: string;
   label: string;
-  kind: "single" | "ensemble";
-  members: string[];
-  available: boolean;
-  model_version: string | null;
-  macro_f1: number | null;
-  balanced_accuracy: number | null;
-  macro_roc_auc: number | null;
-  f1: Record<string, number | null>;
-  confusion_matrix: number[][] | null;
-  perClass: PerClassRow[];
-  best_epoch: number | null;
-  epochs_completed: number | null;
-  epochs: number | null;
+  read: (level: LevelMetrics | undefined) => number | null | undefined;
 }
 
-function isAvailable(v: Pick<ModelView, "macro_f1" | "balanced_accuracy" | "macro_roc_auc" | "confusion_matrix">): boolean {
-  return v.macro_f1 !== null || v.balanced_accuracy !== null || v.macro_roc_auc !== null || v.confusion_matrix !== null;
-}
+const CLASS_LABELS = ["CN", "MCI", "AD"] as const;
+const MODEL_ORDER: readonly string[] = ["resnet18", "resnet50", "densenet121", "ensemble_resnet50_densenet121"];
 
-function emptyView(key: string, labels: readonly string[]): ModelView {
-  const isEnsemble = key.startsWith("ensemble_");
-  return {
-    key,
-    label: modelLabel(key),
-    kind: isEnsemble ? "ensemble" : "single",
-    members: key === ENSEMBLE_KEY ? ["resnet50", "densenet121"] : [key],
-    available: false,
-    model_version: null,
-    macro_f1: null,
-    balanced_accuracy: null,
-    macro_roc_auc: null,
-    f1: Object.fromEntries(labels.map((l) => [l, null])),
-    confusion_matrix: null,
-    perClass: normalizePerClass(null, labels),
-    best_epoch: null,
-    epochs_completed: null,
-    epochs: null,
-  };
-}
+const MODEL_LABELS: Record<string, ModelLabel> = {
+  resnet18: { full: "ResNet-18", chart: "ResNet-18", short: "R18" },
+  resnet50: { full: "ResNet-50", chart: "ResNet-50", short: "R50" },
+  densenet121: { full: "DenseNet-121", chart: "DenseNet-121", short: "D121" },
+  ensemble_resnet50_densenet121: { full: "Ensemble (R50 + D121)", chart: "Ensemble", short: "Ens" },
+  primary: { full: "Model", chart: "Model", short: "Model" },
+};
 
-function viewFromEntry(key: string, entry: Record<string, unknown>, labels: readonly string[]): ModelView {
-  const perClass = normalizePerClass(entry.per_class_metrics, labels);
-  const f1Src = asRecord(entry.per_class_f1);
-  const f1: Record<string, number | null> = {};
-  for (const l of labels) {
-    const direct = f1Src ? num(f1Src[l]) : null;
-    f1[l] = direct ?? perClass.find((r) => r.label === l)?.f1 ?? null;
-  }
-  const kind = entry.kind === "ensemble" || key.startsWith("ensemble_") ? "ensemble" : "single";
-  const members = strList(entry.members);
-  const base = {
-    macro_f1: num(entry.macro_f1),
-    balanced_accuracy: num(entry.balanced_accuracy),
-    macro_roc_auc: num(entry.macro_roc_auc),
-    confusion_matrix: parseMatrix(entry.confusion_matrix),
-  };
-  return {
-    key,
-    label: modelLabel(key),
-    kind,
-    members: members.length > 0 ? members : [key],
-    available: isAvailable(base),
-    model_version: strOrNull(entry.model_version),
-    ...base,
-    f1,
-    perClass,
-    best_epoch: num(entry.best_epoch),
-    epochs_completed: num(entry.epochs_completed),
-    epochs: num(entry.epochs),
-  };
-}
+const labelFor = (key: string): ModelLabel =>
+  MODEL_LABELS[key] ?? { full: key, chart: key, short: key.slice(0, 4).toUpperCase() };
 
-/** Canonical order (R18, R50, D121, ensemble) with placeholders for models not yet evaluated, then any extra models. */
-function buildViews(data: MetricsResponse, labels: readonly string[]): ModelView[] {
-  const byKey = new Map<string, ModelView>();
-  const modelsObj = asRecord((data as unknown as { models?: unknown }).models);
-  if (modelsObj) {
-    for (const [key, raw] of Object.entries(modelsObj)) {
-      const entry = asRecord(raw);
-      if (entry) byKey.set(key, viewFromEntry(key, entry, labels));
+const COLUMNS: ReadonlyArray<Column> = [
+  { key: "macro_f1", label: "Macro F1", read: (l) => l?.macro_f1 },
+  { key: "balanced_accuracy", label: "Bal. Acc", read: (l) => l?.balanced_accuracy },
+  { key: "macro_roc_auc", label: "ROC-AUC", read: (l) => l?.macro_roc_auc },
+  { key: "f1_cn", label: "CN F1", read: (l) => (l?.per_class ?? l?.per_class_metrics)?.["CN"]?.f1 },
+  { key: "f1_mci", label: "MCI F1", read: (l) => (l?.per_class ?? l?.per_class_metrics)?.["MCI"]?.f1 },
+  { key: "f1_ad", label: "AD F1", read: (l) => (l?.per_class ?? l?.per_class_metrics)?.["AD"]?.f1 },
+];
+
+const accuracyFromMatrix = (matrix: number[][] | undefined): number | undefined => {
+  if (!matrix || matrix.length === 0) return undefined;
+  let correct = 0;
+  let total = 0;
+  for (let i = 0; i < matrix.length; i += 1) {
+    const row = matrix[i];
+    if (!row) continue;
+    for (let j = 0; j < row.length; j += 1) {
+      const cell = row[j] ?? 0;
+      total += cell;
+      if (i === j) correct += cell;
     }
   }
-  if (byKey.size === 0) {
-    // Pre-ensemble test_metrics.json: primary model from top-level keys, other models from ablation_table rows.
-    const primaryKey = strOrNull(data.primary_model) ?? "model";
-    byKey.set(
-      primaryKey,
-      viewFromEntry(
-        primaryKey,
-        {
-          macro_f1: data.macro_f1,
-          balanced_accuracy: data.balanced_accuracy,
-          macro_roc_auc: data.macro_roc_auc,
-          confusion_matrix: data.confusion_matrix,
-          per_class_metrics: data.per_class_metrics,
-          model_version: data.model_version,
-          best_epoch: data.best_epoch,
-          epochs_completed: data.epochs_completed,
-          epochs: data.epochs,
-        },
-        labels,
-      ),
-    );
-    for (const row of normalizeAblation(data)) {
-      if (byKey.has(row.model)) continue;
-      const base = {
-        macro_f1: row.macro_f1,
-        balanced_accuracy: row.balanced_accuracy,
-        macro_roc_auc: row.macro_roc_auc,
-        confusion_matrix: null,
-      };
-      byKey.set(row.model, { ...emptyView(row.model, labels), ...base, available: isAvailable(base) });
-    }
-  }
-  const ordered: ModelView[] = MODEL_ORDER.map((k) => byKey.get(k) ?? emptyView(k, labels));
-  byKey.forEach((v, k) => {
-    if (!MODEL_ORDER.includes(k)) ordered.push(v);
-  });
-  return ordered;
+  return total > 0 ? correct / total : undefined;
+};
+
+const fmt = (value: number | null | undefined, digits = 3): string =>
+  typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "—";
+
+function useIsNarrow(maxWidthPx: number): boolean {
+  const [narrow, setNarrow] = useState<boolean>(false);
+  useEffect(() => {
+    const mq = window.matchMedia(`(max-width: ${maxWidthPx}px)`);
+    const update = (): void => setNarrow(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, [maxWidthPx]);
+  return narrow;
 }
 
-function Kpi({ label, value, sub }: { label: string; value: string; sub?: string }) {
+function Card({ title, children, className }: { title: string; children: ReactNode; className?: string }) {
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-      <p className="text-[11px] uppercase tracking-wider text-slate-400">{label}</p>
-      <p className="mt-1 font-mono text-2xl font-semibold text-cyan-300">{value}</p>
-      {sub && <p className="mt-0.5 font-mono text-[11px] text-slate-500">{sub}</p>}
-    </div>
+    <section className={cx("min-w-0 rounded-xl border border-slate-800 bg-slate-900/60 p-3 sm:p-4", className)}>
+      <h3 className="mb-3 text-sm font-semibold text-slate-200">{title}</h3>
+      {children}
+    </section>
   );
 }
 
-function ConfusionMatrix({ labels, matrix }: { labels: readonly string[]; matrix: number[][] }) {
+function ConfusionMatrix({ matrix }: { matrix: number[][] | undefined }) {
+  if (!matrix || matrix.length === 0) {
+    return <p className="text-sm text-slate-500">Confusion matrix not available for this selection.</p>;
+  }
+  const cols = matrix[0]?.length ?? CLASS_LABELS.length;
+  const max = Math.max(1, ...matrix.flat());
+  const gridStyle = { gridTemplateColumns: `auto repeat(${cols}, minmax(0, 1fr))` };
+
   return (
-    <div className="overflow-x-auto">
-      <div
-        className="grid min-w-[340px] gap-1.5"
-        style={{ gridTemplateColumns: `72px repeat(${labels.length}, minmax(64px, 1fr))` }}
-      >
-        <div />
-        {labels.map((l) => (
-          <div key={`p-${l}`} className="pb-1 text-center font-mono text-[11px] text-slate-400">
-            pred {l}
+    <div className="mx-auto w-full max-w-sm">
+      <p className="mb-2 text-center text-[11px] uppercase tracking-wide text-slate-500">Rows: true · Columns: predicted</p>
+      <div className="grid gap-1" style={gridStyle}>
+        <span />
+        {Array.from({ length: cols }, (_, j) => (
+          <span key={`h-${j}`} className="pb-1 text-center text-[10px] font-medium text-slate-400 sm:text-xs">
+            {CLASS_LABELS[j] ?? String(j)}
+          </span>
+        ))}
+        {matrix.map((row, i) => (
+          <div key={`r-${i}`} className="contents">
+            <span className="flex items-center pr-1.5 text-[10px] font-medium text-slate-400 sm:text-xs">
+              {CLASS_LABELS[i] ?? String(i)}
+            </span>
+            {row.map((value, j) => (
+              <span
+                key={`c-${i}-${j}`}
+                style={{ backgroundColor: `rgba(34, 211, 238, ${0.08 + 0.62 * (value / max)})` }}
+                className={cx(
+                  "flex aspect-square items-center justify-center rounded-md text-sm font-semibold tabular-nums text-slate-50 sm:text-base",
+                  i === j && "ring-1 ring-inset ring-teal-300/60",
+                )}
+              >
+                {value}
+              </span>
+            ))}
           </div>
         ))}
-        {labels.map((rowLabel, r) => {
-          const row = matrix[r] ?? [];
-          const rowSum = row.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
-          return (
-            <div key={`row-${rowLabel}`} className="contents">
-              <div className="flex items-center font-mono text-[11px] text-slate-400">true {rowLabel}</div>
-              {labels.map((colLabel, c) => {
-                const v = row[c] ?? 0;
-                const frac = rowSum > 0 ? v / rowSum : 0;
-                const alpha = 0.08 + frac * 0.8;
-                const bg = r === c ? `rgba(34,211,238,${alpha})` : `rgba(251,113,133,${alpha})`;
-                return (
-                  <div
-                    key={`${rowLabel}-${colLabel}`}
-                    className="flex aspect-[4/3] flex-col items-center justify-center rounded-md border border-slate-800"
-                    style={{ background: bg }}
-                    title={`true ${rowLabel} → pred ${colLabel}: ${v} (${(frac * 100).toFixed(1)}% of row)`}
-                  >
-                    <span className="font-mono text-lg font-semibold text-slate-50">{v}</span>
-                    <span className="font-mono text-[10px] text-slate-200/80">{(frac * 100).toFixed(0)}%</span>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
       </div>
     </div>
   );
 }
 
 export default function MetricsTab() {
-  const [state, setState] = useState<LoadState>({ kind: "loading" });
+  const [state, setState] = useState<LoadState>("loading");
+  const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [level, setLevel] = useState<Level>("patient");
   const [selected, setSelected] = useState<string | null>(null);
+  const narrow = useIsNarrow(640);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    getMetrics(ctrl.signal)
-      .then((data) => setState({ kind: "ready", data }))
-      .catch((err: unknown) => {
-        if (isAbortError(err)) return;
-        if (err instanceof ApiRequestError && err.status === 404) {
-          setState({ kind: "empty" });
+    let cancelled = false;
+    void (async () => {
+      try {
+        const data = await getMetrics();
+        if (cancelled) return;
+        if (!data) {
+          setState("empty");
           return;
         }
-        setState({ kind: "error", message: err instanceof Error ? err.message : "Failed to load metrics." });
-      });
-    return () => ctrl.abort();
+        setMetrics(data);
+        setState("ready");
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiRequestError && err.status === 404) {
+          setState("empty");
+          return;
+        }
+        setErrorMsg(
+          err instanceof ApiRequestError
+            ? `${err.status}: ${err.detail}`
+            : err instanceof Error
+              ? err.message
+              : "Failed to load metrics.",
+        );
+        setState("error");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const ready = state.kind === "ready" ? state.data : null;
-  const labels: readonly string[] = ready?.class_labels?.length ? ready.class_labels : CLASS_LABELS;
-  const views = useMemo(() => (ready ? buildViews(ready, labels) : []), [ready, labels]);
+  const entries = useMemo<Array<[string, ModelMetrics]>>(() => {
+    if (!metrics) return [];
+    const models = metrics.models;
+    if (models && Object.keys(models).length > 0) {
+      const known = MODEL_ORDER.filter((k) => k in models);
+      const extra = Object.keys(models).filter((k) => !MODEL_ORDER.includes(k));
+      return [...known, ...extra].map((k) => [k, models[k]] as [string, ModelMetrics]);
+    }
+    return [["primary", { scan_level: metrics.scan_level, patient_level: metrics.patient_level }]];
+  }, [metrics]);
 
-  if (state.kind === "loading") {
+  const hasPatient = entries.some(([, m]) => m.patient_level !== undefined);
+  const hasScan = entries.some(([, m]) => m.scan_level !== undefined);
+  const activeLevel: Level =
+    level === "patient" ? (hasPatient || !hasScan ? "patient" : "scan") : hasScan || !hasPatient ? "scan" : "patient";
+
+  const defaultKey = entries.find(([k]) => k === "resnet50")?.[0] ?? entries.find(([k]) => k.startsWith("ensemble"))?.[0] ?? entries[entries.length - 1]?.[0] ?? null;
+  const activeKey = selected !== null && entries.some(([k]) => k === selected) ? selected : defaultKey;
+
+  const rows = useMemo(
+    () =>
+      entries.map(([key, m]) => ({
+        key,
+        level: activeLevel === "patient" ? m.patient_level : m.scan_level,
+      })),
+    [entries, activeLevel],
+  );
+
+  const bests = useMemo(
+    () => COLUMNS.map((c) => Math.max(...rows.map((r) => c.read(r.level) ?? Number.NEGATIVE_INFINITY))),
+    [rows],
+  );
+
+  const chartData = useMemo(
+    () =>
+      rows.map((r) => ({
+        name: narrow ? labelFor(r.key).short : labelFor(r.key).chart,
+        "Macro F1": r.level?.macro_f1 ?? null,
+        "Balanced Acc": r.level?.balanced_accuracy ?? null,
+        "ROC-AUC": r.level?.macro_roc_auc ?? null,
+      })),
+    [rows, narrow],
+  );
+
+  if (state === "loading") {
     return (
-      <div className="flex items-center justify-center gap-2 py-24 text-sm text-slate-400">
-        <Loader2 className="h-5 w-5 animate-spin text-cyan-400" /> Loading evaluation metrics…
+      <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-400" role="status">
+        <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+        Loading evaluation metrics…
       </div>
     );
   }
 
-  if (state.kind === "empty") {
+  if (state === "empty") {
     return (
-      <div className="mx-auto max-w-lg rounded-xl border border-dashed border-slate-700 bg-slate-900/40 px-6 py-16 text-center">
-        <Inbox className="mx-auto mb-3 h-9 w-9 text-slate-500" />
-        <p className="text-sm font-medium text-slate-200">No evaluation metrics yet</p>
-        <p className="mt-1 text-xs text-slate-400">
-          <span className="font-mono">backend/artifacts/test_metrics.json</span> is written by{" "}
-          <span className="font-mono">ml/train_resnet.py</span> and{" "}
-          <span className="font-mono">ml/eval_ensemble.py</span> after Kaggle training completes.
-        </p>
+      <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 px-4 py-12 text-center text-sm text-slate-400">
+        No evaluation metrics yet. Train on Kaggle and place <code className="text-cyan-300">test_metrics.json</code> in the
+        mounted artifacts directory.
       </div>
     );
   }
 
-  if (state.kind === "error") {
+  if (state === "error" || !metrics) {
     return (
-      <div role="alert" className="mx-auto flex max-w-lg items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-4 text-sm text-rose-200">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-        <span>{state.message}</span>
+      <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-4 text-sm text-rose-200">
+        Failed to load metrics{errorMsg ? `: ${errorMsg}` : "."}
       </div>
     );
   }
 
-  const m = state.data;
-  const availableViews = views.filter((v) => v.available);
-  const primaryKey = strOrNull(m.primary_model);
-  const active: ModelView | undefined =
-    views.find((v) => v.key === selected && v.available) ??
-    views.find((v) => v.key === primaryKey && v.available) ??
-    availableViews[0] ??
-    views[0];
-  const bestKey = availableViews.reduce<ModelView | null>(
-    (best, v) => (v.macro_f1 !== null && (best === null || v.macro_f1 > (best.macro_f1 ?? -1)) ? v : best),
-    null,
-  )?.key;
-  const chartData = availableViews.map((v) => ({
-    model: v.label,
-    macro_f1: v.macro_f1,
-    balanced_accuracy: v.balanced_accuracy,
-    macro_roc_auc: v.macro_roc_auc,
-  }));
-  const chartHasData = chartData.some((r) => r.macro_f1 !== null || r.balanced_accuracy !== null || r.macro_roc_auc !== null);
+  const activeEntry = entries.find(([k]) => k === activeKey);
+  const activeLevelMetrics = activeEntry
+    ? activeLevel === "patient"
+      ? activeEntry[1].patient_level
+      : activeEntry[1].scan_level
+    : undefined;
+
+  const kpis: ReadonlyArray<{ label: string; value: number | null | undefined }> = [
+    { label: "Macro F1", value: activeLevelMetrics?.macro_f1 },
+    { label: "Balanced Accuracy", value: activeLevelMetrics?.balanced_accuracy },
+    { label: "Macro ROC-AUC", value: activeLevelMetrics?.macro_roc_auc },
+    { label: "Accuracy", value: activeLevelMetrics?.accuracy ?? accuracyFromMatrix(activeLevelMetrics?.confusion_matrix) },
+  ];
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-slate-400">
-        <span className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1">
-          model {active?.model_version ?? active?.key ?? m.model_version}
-        </span>
-        <span className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1">{active?.label ?? m.primary_model}</span>
-        {active?.kind === "ensemble" && (
-          <span className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1">
-            soft vote · {active.members.map(modelLabel).join(" + ")}
-          </span>
-        )}
-        <span className="rounded-full border border-teal-500/40 bg-teal-500/10 px-3 py-1 text-teal-300">
-          {m.evaluation_level}-level evaluation
-        </span>
-        {active && active.best_epoch !== null && (
-          <span className="rounded-full border border-slate-700 bg-slate-950 px-3 py-1">
-            best epoch {active.best_epoch} · {active.epochs_completed ?? "?"}/{active.epochs ?? "?"} epochs
-          </span>
-        )}
-      </div>
-
-      <div role="group" aria-label="Select model" className="flex flex-wrap gap-2">
-        {views.map((v) => {
-          const isActive = active?.key === v.key;
-          return (
-            <button
-              key={v.key}
-              type="button"
-              disabled={!v.available}
-              aria-pressed={isActive}
-              onClick={() => setSelected(v.key)}
-              className={[
-                "rounded-lg border px-3 py-1.5 font-mono text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
-                isActive
-                  ? "border-cyan-400/60 bg-cyan-400/10 text-cyan-200"
-                  : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500",
-                v.available ? "" : "cursor-not-allowed opacity-40",
-              ].join(" ")}
-              title={v.available ? `Show ${v.label} metrics` : `${v.label} not evaluated yet`}
-            >
-              {v.label}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Kpi label="Patient Macro F1" value={fmt(active?.macro_f1)} />
-        <Kpi label="Balanced Accuracy" value={fmt(active?.balanced_accuracy)} />
-        <Kpi
-          label="Macro ROC-AUC"
-          value={fmt(active?.macro_roc_auc)}
-          sub={active?.available && active.macro_roc_auc === null ? "undefined for test split" : undefined}
-        />
-        <Kpi label="Test Subjects / Scans" value={`${m.test_subjects} / ${m.test_scans}`} />
-      </div>
-
-      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-cyan-300">
-          Model comparison — patient-level, identical leakage-free test split
-        </h2>
-        <div className="grid gap-6 xl:grid-cols-5">
-          <div className="overflow-x-auto xl:col-span-3">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
-                  <th className="py-2 pr-3 font-medium">Model</th>
-                  <th className="py-2 pr-3 font-medium">Macro F1</th>
-                  <th className="py-2 pr-3 font-medium">Bal. Acc.</th>
-                  <th className="py-2 pr-3 font-medium">Macro ROC-AUC</th>
-                  {labels.map((l) => (
-                    <th key={`h-${l}`} className="py-2 pr-3 font-medium">
-                      F1 {l}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="font-mono text-slate-200">
-                {views.map((v) => (
-                  <tr
-                    key={v.key}
-                    className={`border-b border-slate-800/60 last:border-0 ${active?.key === v.key ? "bg-cyan-400/5" : ""} ${v.available ? "" : "text-slate-500"}`}
-                  >
-                    <td className="py-2 pr-3 font-semibold text-teal-300">
-                      {v.label}
-                      {v.key === bestKey && (
-                        <span className="ml-2 rounded border border-cyan-400/40 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">
-                          best F1
-                        </span>
-                      )}
-                      {!v.available && <span className="ml-2 text-[10px] font-normal text-slate-500">not evaluated</span>}
-                    </td>
-                    <td className="py-2 pr-3">{fmt(v.macro_f1)}</td>
-                    <td className="py-2 pr-3">{fmt(v.balanced_accuracy)}</td>
-                    <td className="py-2 pr-3">{fmt(v.macro_roc_auc)}</td>
-                    {labels.map((l) => (
-                      <td key={`${v.key}-${l}`} className="py-2 pr-3">
-                        {fmt(v.f1[l])}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {chartHasData ? (
-            <div className="h-64 w-full xl:col-span-2">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{ top: 8, right: 8, bottom: 4, left: -16 }}>
-                  <CartesianGrid stroke="#1e293b" vertical={false} />
-                  <XAxis dataKey="model" stroke="#94a3b8" fontSize={10} interval={0} />
-                  <YAxis domain={[0, 1]} stroke="#64748b" fontSize={11} />
-                  <Tooltip
-                    cursor={{ fill: "rgba(148,163,184,0.08)" }}
-                    contentStyle={{ background: "#020617", border: "1px solid #1e293b", borderRadius: 8, fontSize: 12 }}
-                    formatter={(v) => (typeof v === "number" ? v.toFixed(3) : "—")}
-                  />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
-                  <Bar dataKey="macro_f1" name="Macro F1" fill="#22d3ee" radius={[3, 3, 0, 0]} />
-                  <Bar dataKey="balanced_accuracy" name="Bal. Acc." fill="#2dd4bf" radius={[3, 3, 0, 0]} />
-                  <Bar dataKey="macro_roc_auc" name="Macro ROC-AUC" fill="#818cf8" radius={[3, 3, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <p className="text-xs text-slate-400 xl:col-span-2">No comparison rows present in test_metrics.json.</p>
-          )}
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-base font-semibold text-slate-100 sm:text-lg">Held-out test evaluation</h2>
+        <div role="tablist" aria-label="Metric level" className="flex rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+          {(["patient", "scan"] as const).map((l) => {
+            const available = l === "patient" ? hasPatient : hasScan;
+            return (
+              <button
+                key={l}
+                type="button"
+                role="tab"
+                aria-selected={activeLevel === l}
+                disabled={!available}
+                onClick={() => setLevel(l)}
+                className={cx(
+                  "rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none",
+                  activeLevel === l
+                    ? "bg-cyan-400/15 text-cyan-200 ring-1 ring-inset ring-cyan-400/40"
+                    : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                {l === "patient" ? "Patient-level" : "Scan-level"}
+              </button>
+            );
+          })}
         </div>
-      </section>
+      </div>
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-          <h2 className="mb-4 flex items-center gap-2 text-sm font-semibold uppercase tracking-wider text-cyan-300">
-            <BarChart3 className="h-4 w-4" /> Confusion Matrix · {active?.label}
-          </h2>
-          {active?.confusion_matrix ? (
-            <ConfusionMatrix labels={labels} matrix={active.confusion_matrix} />
-          ) : (
-            <p className="text-xs text-slate-400">No confusion matrix recorded for this model.</p>
-          )}
-          <p className="mt-3 text-[11px] text-slate-500">Rows: true class · Columns: predicted · Cell shading: share of true-class row.</p>
-        </section>
+      {entries.length > 1 && (
+        <div className="-mx-3 flex gap-2 overflow-x-auto px-3 pb-1 sm:mx-0 sm:px-0" role="tablist" aria-label="Model">
+          {entries.map(([key]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={activeKey === key}
+              onClick={() => setSelected(key)}
+              className={cx(
+                "shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors motion-reduce:transition-none",
+                activeKey === key
+                  ? "border-teal-300/60 bg-teal-400/10 text-teal-200"
+                  : "border-slate-700 text-slate-400 hover:border-slate-500 hover:text-slate-200",
+              )}
+            >
+              {labelFor(key).full}
+            </button>
+          ))}
+        </div>
+      )}
 
-        <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-          <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-cyan-300">Per-Class Metrics · {active?.label}</h2>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {kpis.map((k) => (
+          <div key={k.label} className="min-w-0 rounded-xl border border-slate-800 bg-slate-900/60 p-3 sm:p-4">
+            <p className="truncate text-[11px] uppercase tracking-wide text-slate-400">{k.label}</p>
+            <p className="mt-1 text-xl font-semibold tabular-nums text-cyan-300 sm:text-2xl">{fmt(k.value)}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <Card title={`Confusion matrix · ${activeKey ? labelFor(activeKey).full : "—"}`}>
+          <ConfusionMatrix matrix={activeLevelMetrics?.confusion_matrix} />
+        </Card>
+
+        <Card title="Per-class metrics">
+          <div className="overflow-x-auto overscroll-x-contain">
+            <table className="w-full min-w-[22rem] text-left text-sm">
+              <thead className="text-[11px] uppercase tracking-wide text-slate-400">
+                <tr>
                   <th className="py-2 pr-3 font-medium">Class</th>
-                  <th className="py-2 pr-3 font-medium">Precision</th>
-                  <th className="py-2 pr-3 font-medium">Recall</th>
-                  <th className="py-2 pr-3 font-medium">F1</th>
-                  <th className="py-2 font-medium">Support</th>
+                  <th className="px-3 py-2 font-medium">Precision</th>
+                  <th className="px-3 py-2 font-medium">Recall</th>
+                  <th className="px-3 py-2 font-medium">F1</th>
+                  <th className="py-2 pl-3 font-medium">Support</th>
                 </tr>
               </thead>
-              <tbody className="font-mono text-slate-200">
-                {(active?.perClass ?? []).map((r) => (
-                  <tr key={r.label} className="border-b border-slate-800/60 last:border-0">
-                    <td className="py-2 pr-3 font-semibold text-teal-300">{r.label}</td>
-                    <td className="py-2 pr-3">{fmt(r.precision)}</td>
-                    <td className="py-2 pr-3">{fmt(r.recall)}</td>
-                    <td className="py-2 pr-3">{fmt(r.f1)}</td>
-                    <td className="py-2">{r.support ?? "—"}</td>
-                  </tr>
-                ))}
+              <tbody className="divide-y divide-slate-800 tabular-nums text-slate-200">
+                {CLASS_LABELS.map((c) => {
+                  const pc = (activeLevelMetrics?.per_class ?? activeLevelMetrics?.per_class_metrics)?.[c];
+                  return (
+                    <tr key={c}>
+                      <td className="py-2 pr-3 font-medium text-teal-300">{c}</td>
+                      <td className="px-3 py-2">{fmt(pc?.precision)}</td>
+                      <td className="px-3 py-2">{fmt(pc?.recall)}</td>
+                      <td className="px-3 py-2">{fmt(pc?.f1)}</td>
+                      <td className="py-2 pl-3">{typeof pc?.support === "number" ? pc.support : "—"}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-        </section>
+        </Card>
       </div>
+
+      <Card title={`Model comparison · ${activeLevel === "patient" ? "patient-level" : "scan-level"}`}>
+        <div className="-mx-3 overflow-x-auto overscroll-x-contain scroll-smooth px-3 sm:mx-0 sm:px-0 [-webkit-overflow-scrolling:touch]">
+          <table className="w-full min-w-[40rem] text-left text-sm">
+            <thead className="text-[11px] uppercase tracking-wide text-slate-400">
+              <tr>
+                <th className="sticky left-0 z-10 bg-slate-900 py-2 pr-3 font-medium">Model</th>
+                {COLUMNS.map((c) => (
+                  <th key={c.key} className="whitespace-nowrap px-3 py-2 font-medium">
+                    {c.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800 tabular-nums">
+              {rows.map((r) => (
+                <tr key={r.key} className={cx(r.key === activeKey && "bg-cyan-400/5")}>
+                  <th
+                    scope="row"
+                    className="sticky left-0 z-10 whitespace-nowrap bg-slate-900 py-2 pr-3 text-left font-medium text-slate-200"
+                  >
+                    {labelFor(r.key).full}
+                  </th>
+                  {COLUMNS.map((c, idx) => {
+                    const v = c.read(r.level);
+                    const best = typeof v === "number" && v === bests[idx];
+                    return (
+                      <td key={c.key} className={cx("whitespace-nowrap px-3 py-2", best ? "font-semibold text-cyan-300" : "text-slate-300")}>
+                        {fmt(v)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <Card title="Aggregate metric comparison">
+        <div className="h-64 w-full min-w-0 sm:h-72">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={chartData} margin={{ top: 8, right: narrow ? 4 : 12, left: narrow ? -18 : -8, bottom: 0 }} barCategoryGap="18%">
+              <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
+              <XAxis dataKey="name" interval={0} tick={{ fill: "#94a3b8", fontSize: narrow ? 11 : 12 }} axisLine={{ stroke: "#334155" }} tickLine={false} />
+              <YAxis domain={[0, 1]} tickCount={6} width={36} tick={{ fill: "#94a3b8", fontSize: 11 }} axisLine={{ stroke: "#334155" }} tickLine={false} tickFormatter={(v: number) => v.toFixed(1)} />
+              <Tooltip
+                cursor={{ fill: "rgba(148,163,184,0.08)" }}
+                contentStyle={{ background: "#0f172a", border: "1px solid #334155", borderRadius: 8, fontSize: 12 }}
+                labelStyle={{ color: "#e2e8f0" }}
+                formatter={(value) => (typeof value === "number" ? value.toFixed(3) : String(value ?? "—"))}
+              />
+              <Legend wrapperStyle={{ fontSize: 11, color: "#94a3b8" }} />
+              <Bar dataKey="Macro F1" fill="#22d3ee" radius={[3, 3, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="Balanced Acc" fill="#2dd4bf" radius={[3, 3, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="ROC-AUC" fill="#cbd5e1" radius={[3, 3, 0, 0]} maxBarSize={28} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </Card>
     </div>
   );
 }

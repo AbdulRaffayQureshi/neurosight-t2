@@ -1,192 +1,285 @@
 "use client";
 
+import { AlertTriangle, Loader2, ScanLine, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, BrainCircuit, Info, LineChart, ScanSearch } from "lucide-react";
-import GradCamViewer from "@/components/GradCamViewer";
-import MetricsTab from "@/components/MetricsTab";
-import ProbabilityChart from "@/components/ProbabilityChart";
-import UploadZone from "@/components/UploadZone";
-import { API_BASE_URL, describeError, getHealth, isAbortError, predictScan } from "@/lib/api";
-import type { HealthResponse, PredictResponse } from "@/types/api";
+import BrandLogo from "../components/BrandLogo";
+import GradCamViewer from "../components/GradCamViewer";
+import MetricsTab from "../components/MetricsTab";
+import ProbabilityChart from "../components/ProbabilityChart";
+import UploadZone from "../components/UploadZone";
+import { ApiRequestError, getHealth, predictScan } from "../lib/api";
+import { cx } from "../lib/cx";
+import type { PredictResponse } from "../types/api";
 
-type TabId = "live" | "metrics";
-type HealthState = { kind: "checking" } | { kind: "offline" } | { kind: "online"; health: HealthResponse };
+type Tab = "scan" | "metrics";
+type BackendState = "checking" | "online" | "offline";
 
-const HEALTH_POLL_MS = 15_000;
+const HEALTH_POLL_MS = 15000;
 
-function isVolumeFile(name: string): boolean {
+const TABS: ReadonlyArray<{ id: Tab; label: string }> = [
+  { id: "scan", label: "Live Scan" },
+  { id: "metrics", label: "Metrics" },
+];
+
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const scanFormat = (name: string): string => {
   const lower = name.toLowerCase();
-  return lower.endsWith(".nii") || lower.endsWith(".nii.gz");
-}
-
-function HealthPill({ state }: { state: HealthState }) {
-  let dot = "bg-slate-500";
-  let text = "Checking backend…";
-  if (state.kind === "offline") {
-    dot = "bg-rose-500";
-    text = "Backend offline";
-  } else if (state.kind === "online") {
-    if (state.health.model_loaded) {
-      dot = "bg-emerald-400";
-      text = `${state.health.backbone ?? "model"} · ${state.health.device}`;
-    } else {
-      dot = "bg-amber-400";
-      text = "Online · weights pending";
-    }
-  }
-  return (
-    <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1 font-mono text-xs text-slate-300">
-      <span className={`h-2 w-2 rounded-full ${dot} ${state.kind === "online" && state.health.model_loaded ? "animate-pulse" : ""}`} />
-      {text}
-    </span>
-  );
-}
+  if (lower.endsWith(".nii.gz")) return "nii.gz";
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 ? lower.slice(dot + 1) : "unknown";
+};
 
 export default function Page() {
-  const [tab, setTab] = useState<TabId>("live");
-  const [health, setHealth] = useState<HealthState>({ kind: "checking" });
+  const [tab, setTab] = useState<Tab>("scan");
+  const [backend, setBackend] = useState<BackendState>("checking");
+  const [modelLoaded, setModelLoaded] = useState<boolean | null>(null);
+
+  const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<PredictResponse | null>(null);
-  const [activeFile, setActiveFile] = useState<File | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [sliceLoading, setSliceLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const predictAbort = useRef<AbortController | null>(null);
+  const [viewerKey, setViewerKey] = useState<number>(0);
+  const requestSeq = useRef<number>(0);
+
+  const isAnalyzing = isLoading || sliceLoading;
 
   useEffect(() => {
     let cancelled = false;
-    let ctrl = new AbortController();
-    const poll = () => {
-      ctrl.abort();
-      ctrl = new AbortController();
-      getHealth(ctrl.signal)
-        .then((h) => !cancelled && setHealth({ kind: "online", health: h }))
-        .catch((err: unknown) => {
-          if (!cancelled && !isAbortError(err)) setHealth({ kind: "offline" });
-        });
+    const poll = async (): Promise<void> => {
+      try {
+        const health = await getHealth();
+        if (cancelled) return;
+        setBackend("online");
+        setModelLoaded(health.model_loaded);
+      } catch {
+        if (cancelled) return;
+        setBackend("offline");
+      }
     };
-    poll();
-    const id = window.setInterval(poll, HEALTH_POLL_MS);
+    void poll();
+    const id = window.setInterval(() => void poll(), HEALTH_POLL_MS);
     return () => {
       cancelled = true;
-      ctrl.abort();
       window.clearInterval(id);
     };
   }, []);
 
-  const runPredict = useCallback(async (file: File, sliceIndex: number | null) => {
-    predictAbort.current?.abort();
-    const ctrl = new AbortController();
-    predictAbort.current = ctrl;
-    setActiveFile(file);
-    setLoading(true);
+  const runPredict = useCallback(async (scan: File, sliceIndex: number | undefined, isSliceRequery: boolean): Promise<void> => {
+    const seq = ++requestSeq.current;
     setError(null);
+    if (isSliceRequery) setSliceLoading(true);
+    else setIsLoading(true);
     try {
-      const r = await predictScan(file, sliceIndex, ctrl.signal);
-      if (ctrl.signal.aborted) return;
-      setResult(r);
+      const response = await predictScan(scan, sliceIndex);
+      if (seq !== requestSeq.current) return;
+      setResult(response);
     } catch (err) {
-      if (isAbortError(err) || ctrl.signal.aborted) return;
-      setError(describeError(err));
+      if (seq !== requestSeq.current) return;
+      setError(
+        err instanceof ApiRequestError
+          ? `${err.status}: ${err.detail}`
+          : err instanceof Error
+            ? err.message
+            : "Prediction failed.",
+      );
     } finally {
-      if (predictAbort.current === ctrl) setLoading(false);
+      if (seq === requestSeq.current) {
+        setIsLoading(false);
+        setSliceLoading(false);
+      }
     }
   }, []);
 
-  const handleClear = useCallback(() => {
-    predictAbort.current?.abort();
-    setActiveFile(null);
+  const handleFile = useCallback(
+    (selected: File): void => {
+      setFile(selected);
+      setResult(null);
+      setViewerKey((k) => k + 1);
+      void runPredict(selected, undefined, false);
+    },
+    [runPredict],
+  );
+
+  const handleClear = useCallback((): void => {
+    requestSeq.current += 1;
+    setFile(null);
     setResult(null);
     setError(null);
-    setLoading(false);
+    setIsLoading(false);
+    setSliceLoading(false);
   }, []);
 
-  const tabBtn = (id: TabId, label: string, icon: React.ReactNode) => (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={tab === id}
-      onClick={() => setTab(id)}
-      className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-        tab === id ? "border-cyan-400 text-cyan-200" : "border-transparent text-slate-400 hover:text-slate-200"
-      }`}
-    >
-      {icon}
-      {label}
-    </button>
+  const handleSliceCommit = useCallback(
+    (index: number): void => {
+      if (file) void runPredict(file, index, true);
+    },
+    [file, runPredict],
   );
+
+  const format = file ? scanFormat(file.name) : null;
+  const canScrub = format === "nii" || format === "nii.gz";
+
+  const pill =
+    backend === "offline"
+      ? { short: "Offline", long: "API offline", dot: "bg-rose-400", tone: "border-rose-500/40 text-rose-200" }
+      : backend === "checking"
+        ? { short: "…", long: "Connecting", dot: "bg-slate-400", tone: "border-slate-700 text-slate-300" }
+        : modelLoaded === false
+          ? { short: "No model", long: "Model not loaded", dot: "bg-amber-400", tone: "border-amber-500/40 text-amber-200" }
+          : { short: "Online", long: "API online", dot: "bg-teal-400", tone: "border-teal-500/40 text-teal-200" };
+
+  const metadataRows: Array<[string, string]> =
+    file && result
+      ? [
+          ["File", file.name],
+          ["Size", formatBytes(file.size)],
+          ["Format", `.${format ?? "unknown"}`],
+          ["Axial slice", `${result.slice_index_used} / ${Math.max(0, result.total_slices - 1)}`],
+          ["Serving", result.serving_mode ?? "single"],
+          ...(result.ensemble_members && result.ensemble_members.length > 0
+            ? ([["Members", result.ensemble_members.join(", ")]] as Array<[string, string]>)
+            : []),
+          ["Heatmap", result.heatmap_source === "member_mean" ? "Ensemble member mean" : "Single model"],
+        ]
+      : [];
 
   return (
     <div className="flex min-h-screen flex-col">
-      <header className="sticky top-0 z-20 border-b border-slate-800 bg-slate-950/85 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <BrainCircuit className="h-6 w-6 text-cyan-400" />
-            <div>
-              <h1 className="text-base font-semibold leading-tight text-slate-100">NeuroSight-T2</h1>
-              <p className="text-[11px] leading-tight text-slate-500">ADNI T2-FLAIR · CN / MCI / AD · Grad-CAM</p>
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-md">
+        <div className="mx-auto flex w-full max-w-[1600px] flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 flex-1 items-center gap-3 sm:flex-none">
+            <BrandLogo isAnalyzing={isAnalyzing} />
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-semibold leading-tight text-slate-100">NeuroSight-T2</h1>
+              <p className="hidden text-xs text-slate-400 sm:block">T2-FLAIR MRI staging · CN / MCI / AD · Grad-CAM</p>
             </div>
           </div>
-          <HealthPill state={health} />
+
+          <nav
+            role="tablist"
+            aria-label="Sections"
+            className="order-last flex w-full rounded-lg border border-slate-800 bg-slate-900/70 p-0.5 sm:order-none sm:ml-4 sm:w-auto"
+          >
+            {TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === t.id}
+                onClick={() => setTab(t.id)}
+                className={cx(
+                  "flex-1 whitespace-nowrap rounded-md px-4 py-1.5 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400 motion-reduce:transition-none sm:flex-none",
+                  tab === t.id ? "bg-cyan-400/15 text-cyan-200 ring-1 ring-inset ring-cyan-400/40" : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                {t.label}
+              </button>
+            ))}
+          </nav>
+
+          <span
+            role="status"
+            className={cx("inline-flex shrink-0 items-center gap-2 rounded-full border bg-slate-900/70 px-2.5 py-1 text-xs font-medium sm:ml-auto", pill.tone)}
+          >
+            <span className={cx("h-2 w-2 rounded-full", pill.dot, backend === "checking" && "animate-pulse motion-reduce:animate-none")} aria-hidden="true" />
+            <span className="sm:hidden">{pill.short}</span>
+            <span className="hidden sm:inline">{pill.long}</span>
+          </span>
         </div>
-        <nav className="mx-auto flex max-w-7xl gap-1 px-4" role="tablist" aria-label="Sections">
-          {tabBtn("live", "Live Scan Analysis", <ScanSearch className="h-4 w-4" />)}
-          {tabBtn("metrics", "Model Evaluation", <LineChart className="h-4 w-4" />)}
-        </nav>
       </header>
 
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6">
-        {health.kind === "online" && !health.health.model_loaded && (
-          <div role="status" className="mb-5 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-            <Info className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>
-              Model weights are not loaded. <span className="font-mono">resnet_t2_best.pt</span> is pending Kaggle GPU training; predictions return 503 until it is
-              placed in <span className="font-mono">backend/artifacts/</span>.
-            </span>
+      <main className="mx-auto w-full max-w-[1600px] flex-1 px-3 py-4 sm:px-6 sm:py-6 lg:px-8">
+        {backend === "offline" && (
+          <div role="alert" className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2.5 text-sm text-rose-200">
+            <WifiOff className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            Backend unreachable. Check that the API is running and NEXT_PUBLIC_API_URL is correct.
           </div>
         )}
-        {health.kind === "offline" && (
-          <div role="alert" className="mb-5 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>
-              Cannot reach FastAPI at <span className="font-mono">{API_BASE_URL}</span>. Start the backend and verify <span className="font-mono">CORS_ORIGINS</span>.
-            </span>
+        {backend === "online" && modelLoaded === false && (
+          <div role="status" className="mb-4 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2.5 text-sm text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            Model weights not loaded. Predictions return 503 until a checkpoint is mounted.
           </div>
         )}
 
-        {tab === "live" ? (
-          <div className="grid gap-6 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)]">
-            <div className="space-y-6">
-              <UploadZone loading={loading} error={error} onAnalyze={(f) => void runPredict(f, null)} onClear={handleClear} />
-            </div>
-            <div className="space-y-6">
-              {result && activeFile ? (
-                <>
-                  <ProbabilityChart result={result} />
-                  <GradCamViewer
-                    result={result}
-                    isVolume={isVolumeFile(activeFile.name)}
-                    loading={loading}
-                    onSliceCommit={(i) => void runPredict(activeFile, i)}
-                  />
-                </>
-              ) : (
-                <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 px-6 text-center">
-                  <ScanSearch className="mb-3 h-10 w-10 text-slate-600" />
-                  <p className="text-sm text-slate-300">No analysis yet</p>
-                  <p className="mt-1 text-xs text-slate-500">Upload a T2 scan to see the predicted stage, class probabilities, and Grad-CAM attention map.</p>
+        {tab === "metrics" ? (
+          <MetricsTab />
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:grid-rows-[auto_auto_1fr] lg:gap-6">
+            <div className="min-w-0 space-y-3 lg:col-span-4 lg:col-start-1 lg:row-start-1">
+              <UploadZone loading={isLoading} error={error} onAnalyze={handleFile} onClear={handleClear} />
+              {error && (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2.5 text-sm text-rose-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 break-words">{error}</span>
                 </div>
               )}
             </div>
+
+            <div className="min-w-0 lg:col-span-8 lg:col-start-5 lg:row-span-3 lg:row-start-1">
+              {result && file ? (
+                <GradCamViewer
+                  key={viewerKey}
+                  originalB64={result.original_slice_b64}
+                  heatmapB64={result.heatmap_only_b64}
+                  sliceIndex={result.slice_index_used}
+                  totalSlices={result.total_slices}
+                  classLabel={String(result.predicted_class)}
+                  canScrub={canScrub}
+                  isSliceLoading={sliceLoading}
+                  onSliceCommit={handleSliceCommit}
+                />
+              ) : (
+                <div className="flex min-h-[16rem] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-6 text-center text-sm text-slate-400 lg:min-h-[28rem]">
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="h-6 w-6 animate-spin text-cyan-300 motion-reduce:animate-none" aria-hidden="true" />
+                      Running inference…
+                    </>
+                  ) : (
+                    <>
+                      <ScanLine className="h-7 w-7 text-slate-600" aria-hidden="true" />
+                      Upload a T2-FLAIR scan (.nii, .nii.gz, .png, .jpg) to view the slice and Grad-CAM.
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {result && (
+              <div className="min-w-0 lg:col-span-4 lg:col-start-1 lg:row-start-2">
+                <ProbabilityChart result={result} />
+              </div>
+            )}
+
+            {result && (
+              <section
+                aria-label="Scan metadata"
+                className="min-w-0 self-start rounded-xl border border-slate-800 bg-slate-900/60 p-3 sm:p-4 lg:col-span-4 lg:col-start-1 lg:row-start-3"
+              >
+                <h2 className="mb-3 text-sm font-semibold text-slate-200">Scan Metadata</h2>
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
+                  {metadataRows.map(([label, value]) => (
+                    <div key={label} className="contents">
+                      <dt className="text-slate-400">{label}</dt>
+                      <dd className="break-words text-right text-slate-200">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            )}
           </div>
-        ) : (
-          <MetricsTab />
         )}
       </main>
 
-      <footer className="border-t border-slate-800 bg-slate-950">
-        <p className="mx-auto max-w-7xl px-4 py-4 text-center text-[11px] leading-relaxed text-slate-500">
-          Research prototype only. Not a medical device; not validated for clinical use, diagnosis, or treatment decisions. Outputs must not replace evaluation by a
-          qualified clinician. Trained on ADNI data; Grad-CAM highlights model attention, not causal pathology.
-        </p>
+      <footer className="border-t border-slate-800/80 px-3 py-4 text-center text-xs text-slate-500 sm:px-6">
+        Research prototype for ADNI T2-FLAIR analysis. Not a medical device; outputs are not for clinical diagnosis.
       </footer>
     </div>
   );

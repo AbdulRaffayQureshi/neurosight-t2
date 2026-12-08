@@ -21,6 +21,10 @@ export interface PredictResponse {
   gradcam_overlay_b64: string;
   inference_ms: number;
   model_version: string;
+  serving_mode?: ServingMode;
+  ensemble_members?: string[];
+  member_probabilities?: Record<string, Record<ClassLabel, number>>;
+  heatmap_source?: HeatmapSource;
 }
 
 export type MetricValue = number | null;
@@ -65,9 +69,37 @@ export interface MetricsResponse {
   best_epoch: number;
   best_val_macro_f1: MetricValue;
   history: unknown;
+  models?: Record<string, ModelMetrics>;
 }
 
 /** Wire shape of every backend error body. */
 export interface ApiError {
   detail: string;
+}
+
+export type ServingMode = "single" | "ensemble";
+
+export type HeatmapSource = "single_model" | "member_mean";
+
+export interface LevelMetrics {
+  accuracy?: number;
+  macro_f1?: number;
+  balanced_accuracy?: number;
+  macro_roc_auc?: number;
+  per_class?: Record<string, PerClassMetric>;
+  per_class_metrics?: Record<string, PerClassMetric>;
+  /** Rows = true [CN, MCI, AD], columns = predicted [CN, MCI, AD]. */
+  confusion_matrix?: number[][];
+}
+
+export interface ModelMetrics {
+  scan_level?: LevelMetrics;
+  patient_level?: LevelMetrics;
+}
+
+export interface TrainingHistoryPoint {
+  epoch: number;
+  train_loss?: number;
+  val_loss?: number;
+  val_macro_f1?: number;
 }
