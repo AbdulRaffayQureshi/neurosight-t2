@@ -30,3 +30,32 @@ body {
   background: #1e293b;
   border-radius: 4px;
 }
+/* ---------- Print / PDF research report ---------- */
+@page {
+  margin: 12mm;
+  size: A4 portrait;
+}
+
+@media print {
+  :root {
+    color-scheme: light;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    background-attachment: scroll !important;
+    color: #0f172a;
+    min-height: 0;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  ::-webkit-scrollbar {
+    display: none;
+  }
+}

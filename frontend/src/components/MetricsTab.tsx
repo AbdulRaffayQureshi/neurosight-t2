@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { cx } from "../lib/cx";
 import { ApiRequestError, getMetrics } from "../lib/api";
+import TrainingCurvesCard from "./TrainingCurvesCard";
 import type { LevelMetrics, MetricsResponse, ModelMetrics } from "../types/api";
 
 type LoadState = "loading" | "ready" | "empty" | "error";
@@ -348,6 +349,13 @@ export default function MetricsTab() {
           </div>
         </Card>
       </div>
+
+      <TrainingCurvesCard
+        metrics={metrics}
+        activeKey={activeKey}
+        activeLabel={activeKey ? labelFor(activeKey).full : "—"}
+        primaryLabel={labelFor(metrics.primary_model).full}
+      />
 
       <Card title={`Model comparison · ${activeLevel === "patient" ? "patient-level" : "scan-level"}`}>
         <div className="-mx-3 overflow-x-auto overscroll-x-contain scroll-smooth px-3 sm:mx-0 sm:px-0 [-webkit-overflow-scrolling:touch]">

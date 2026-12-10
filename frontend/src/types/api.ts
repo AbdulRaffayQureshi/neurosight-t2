@@ -68,6 +68,7 @@ export interface MetricsResponse {
   epochs_completed: number;
   best_epoch: number;
   best_val_macro_f1: MetricValue;
+  warmup_epochs?: number;
   history: unknown;
   models?: Record<string, ModelMetrics>;
 }
@@ -99,7 +100,11 @@ export interface ModelMetrics {
 
 export interface TrainingHistoryPoint {
   epoch: number;
+  stage?: string;
+  lr?: number;
   train_loss?: number;
   val_loss?: number;
   val_macro_f1?: number;
+  val_balanced_accuracy?: number;
+  seconds?: number;
 }
